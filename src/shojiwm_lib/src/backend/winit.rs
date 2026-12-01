@@ -975,6 +975,598 @@ fn init_winit_dmabuf(backend: &mut winit::WinitGraphicsBackend<GlesRenderer>, st
     state.dmabuf_global = Some(global);
 }
 
+/// Draw one frame into the winit window.
+///
+/// The loop drives this, not winit: a dispatch round that changed something
+/// buys one frame (see the idle callback in [`init_winit`]), the same shape the
+/// tty backend uses.
+pub(crate) fn draw_frame(
+    state: &mut ShojiWM,
+    backend: &mut winit::WinitGraphicsBackend<GlesRenderer>,
+    output: &Output,
+    damage_tracker: &mut OutputDamageTracker,
+    blink_damage_tracker: &mut OutputDamageTracker,
+) {
+    timescope::scope!("winit redraw");
+    sync_winit_damage_tracker(damage_tracker, output);
+    sync_winit_damage_tracker(blink_damage_tracker, output);
+    let redraw_started_at = Instant::now();
+    let spike_threshold_ms = animation_spike_threshold_ms();
+    let decorations_refresh_started_at = Instant::now();
+    {
+        timescope::scope!("winit refresh_window_decorations");
+        if let Err(err) =
+            state.refresh_window_decorations_for_output(Some(output.name().as_str()))
+        {
+            warn!(error = ?err, "failed to refresh window decorations for winit");
+        }
+    }
+    state.refresh_drag_views();
+    let decorations_refresh_elapsed_ms =
+        decorations_refresh_started_at.elapsed().as_secs_f64() * 1000.0;
+    crate::backend::tty::report_pending_effect_errors(state);
+    let layer_effects_started_at = Instant::now();
+    {
+        timescope::scope!("winit refresh_layer_and_popup_effects");
+        if let Err(err) =
+            state.refresh_layer_effects_for_output(output.name().as_str())
+        {
+            warn!(error = ?err, "failed to refresh layer effects for winit");
+        }
+        if let Err(err) =
+            state.refresh_popup_effects_for_output(output.name().as_str())
+        {
+            warn!(error = ?err, "failed to refresh popup effects for winit");
+        }
+    }
+    let layer_effects_elapsed_ms =
+        layer_effects_started_at.elapsed().as_secs_f64() * 1000.0;
+
+    let size = backend.window_size();
+    let damage = Rectangle::from_size(size);
+
+    let mut should_submit_frame = false;
+    // The frame's scene, kept for the ext-image-copy-capture frames
+    // rendered after it is submitted.
+    let capture_elements: Vec<WinitRenderElements>;
+    let mut timing = WinitAnimationTimingMetrics::default();
+    {
+        timescope::scope!("winit scene build");
+        let scene_build_started_at = Instant::now();
+        crate::backend::lock_scene::apply_pending();
+        let (renderer, mut framebuffer) = backend.bind().unwrap();
+        let output_geo = state.space.output_geometry(&output).unwrap();
+        let scale =
+            smithay::utils::Scale::from(output.current_scale().fractional_scale());
+        let windows_top_to_bottom: Vec<_> = state
+            .windows_for_output_top_to_bottom(&output)
+            .into_iter()
+            .cloned()
+            .collect();
+        let mut extra_damage = state.pending_decoration_damage.clone();
+        if state.take_full_damage(&output.name()) {
+            extra_damage.push(crate::ssd::LogicalRect::new(
+                output_geo.loc.x,
+                output_geo.loc.y,
+                output_geo.size.w,
+                output_geo.size.h,
+            ));
+        }
+        let (_, _lower_layer_elements) =
+            window_render::layer_elements_for_output(renderer, &output, scale, 1.0);
+
+        let composition_plan =
+            state.output_composition_plan(output.name().as_str());
+        let composition_all_windows =
+            if composition_plan.selected_window_ids().is_empty() {
+                Vec::new()
+            } else {
+                state.windows_top_to_bottom_all()
+            };
+        // Fullscreen fast path (mirrors tty): collapse the
+        // scene to "overlay layers above one raw client
+        // surface". Winit has no DRM planes so no scanout,
+        // but stacking policy and perf behavior stay aligned.
+        let fullscreen_scanout = if composition_plan.has_default_windows() {
+            crate::backend::tty::fullscreen_scanout_window(
+                &state.space,
+                &state.window_decorations,
+                &windows_top_to_bottom,
+                state.closing_window_snapshots.len(),
+                &output,
+                output_geo,
+                scale,
+            )
+        } else {
+            None
+        };
+        crate::backend::tty::note_fullscreen_fast_path_transition(
+            output.name().as_str(),
+            fullscreen_scanout.is_some(),
+        );
+        let mut composition_windows = std::collections::HashSet::new();
+        let mut composition_targets = state
+            .composition_targets
+            .remove(output.name().as_str())
+            .unwrap_or_default();
+        let scene_context = crate::backend::composition::SceneContext {
+            output_geo,
+            scale,
+            primary: true,
+            scope: output.name(),
+        };
+        let built = {
+            let mut scene = WinitScene {
+                renderer: &mut *renderer,
+                state: &mut *state,
+                output: &output,
+                windows_top_to_bottom: &windows_top_to_bottom,
+                all_windows_top_to_bottom: &composition_all_windows,
+                fullscreen_window: fullscreen_scanout.as_ref(),
+                extra_damage: &mut extra_damage,
+                composition_windows: &mut composition_windows,
+            };
+            crate::backend::composition::Builder::new(
+                &composition_plan,
+                &output.name(),
+            )
+            .build(&mut scene, &mut composition_targets, &scene_context)
+        };
+        state
+            .composition_targets
+            .insert(output.name(), composition_targets);
+        {
+            let ShojiWM {
+                composition_scope_caches,
+                window_decorations,
+                ..
+            } = &mut *state;
+            composition_scope_caches.retain_scopes(
+                output.name().as_str(),
+                &composition_plan,
+                window_decorations,
+            );
+        }
+        if composition_windows.is_empty() {
+            state.composition_windows.remove(output.name().as_str());
+        } else {
+            state.composition_windows.insert(output.name(), composition_windows);
+        }
+        let mut built = built.unwrap_or_else(|error| {
+            warn!(?error, "failed to build the winit scene");
+            crate::backend::composition::BuiltScene {
+                elements: Vec::new(),
+                below_layers: 0,
+                covers_fullscreen: false,
+                presentation: Default::default(),
+            }
+        });
+        for snapshot in state
+            .live_window_snapshots
+            .values()
+            .chain(state.complete_window_snapshots.values())
+        {
+            built.presentation.add_snapshot(snapshot);
+        }
+        let scene_elements = built.elements;
+        let composition_presentation = built.presentation;
+        let mut overlay_below_layers = built.below_layers;
+
+        let computed_damage = if state.damage_blink_enabled {
+            match blink_damage_tracker.damage_output(1, &scene_elements) {
+                Ok((damage, _)) => damage.cloned(),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        if state.damage_blink_enabled {
+            if let Some(damage) = computed_damage.as_deref() {
+                state.record_damage_blink(&output, damage);
+            }
+            if manual_invalidate_debug_enabled() {
+                info!(
+                    output = %output.name(),
+                    extra_damage = ?extra_damage,
+                    blink_visible = ?state.damage_blink_rects_for_output(&output),
+                    "manual invalidate blink inputs"
+                );
+            }
+        }
+
+        let mut content_elements: Vec<WinitRenderElements> = Vec::new();
+        content_elements.extend(
+            damage::elements_for_output(&extra_damage, output_geo)
+                .into_iter()
+                .map(WinitRenderElements::Damage),
+        );
+        overlay_below_layers += content_elements.len();
+        content_elements.extend(scene_elements);
+        let live_locker = state.session_lock_surface_for_output(&output)
+            .as_ref().is_some_and(crate::backend::lock_scene::locker_ready);
+        if state.session_lock_active {
+            content_elements = Vec::new();
+            if let Some(lock_surface) = state
+                .session_lock_surface_for_output(&output)
+                .filter(|_| live_locker)
+            {
+                // The lock surface in front of the selected roots, then
+                // unlock overlays over both: their snapshot is this lock
+                // scene only, without the diagnostics added below.
+                content_elements.extend(
+                    crate::backend::window::lock_surface_elements(
+                        renderer,
+                        &lock_surface,
+                        scale,
+                        1.0,
+                    )
+                    .into_iter()
+                    .map(WinitRenderElements::Window),
+                );
+                content_elements.extend(
+                    crate::backend::lock_scene::background_elements(
+                        renderer,
+                        &state.space,
+                        &state.window_decorations,
+                        &output,
+                        scale,
+                    )
+                    .into_iter()
+                    .map(WinitRenderElements::Window),
+                );
+                state.output_overlays.render(
+                    renderer,
+                    &output,
+                    (output_geo.size.w, output_geo.size.h),
+                    scale,
+                    &mut content_elements,
+                    0,
+                    WinitRenderElements::Snapshot,
+                );
+            }
+        }
+        if !state.session_lock_active {
+            state.output_overlays.render(renderer, &output,
+                (output_geo.size.w, output_geo.size.h), scale, &mut content_elements,
+                overlay_below_layers, WinitRenderElements::Snapshot);
+            // Drag views: above everything (the host draws the cursor).
+            let pointer = state
+                .seat
+                .get_pointer()
+                .map(|pointer| pointer.current_location())
+                .unwrap_or_default();
+            let drag_elements = crate::backend::dnd::drag_elements(
+                renderer,
+                &mut state.dnd,
+                &output,
+                output_geo,
+                scale,
+                pointer,
+            );
+            content_elements.splice(
+                0..0,
+                drag_elements
+                    .into_iter()
+                    .map(|element| match element {
+                        crate::backend::dnd::DragElement::Texture(element) => {
+                            WinitRenderElements::TransformedSnapshot(element)
+                        }
+                        crate::backend::dnd::DragElement::Backdrop(element) => {
+                            WinitRenderElements::TransformedDecoration(element)
+                        }
+                    }),
+            );
+        }
+
+        let mut elements: Vec<WinitRenderElements> = Vec::new();
+        let error_text_elements = crate::config_error::text_elements_for_output(
+            renderer,
+            &mut state.text_rasterizer,
+            state.config_error_report.as_ref(),
+            output_geo,
+            scale,
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .map(WinitRenderElements::Text);
+        let error_background_elements =
+            crate::config_error::background_elements_for_output(
+                state.config_error_report.as_ref(),
+                output_geo,
+                scale,
+            )
+            .into_iter()
+            .map(WinitRenderElements::Blink);
+        // FPS overlay sits in front of everything else; build
+        // before the blink + content layers so it ends up at
+        // index 0 (top-most under smithay's element model).
+        let fps_overlay_elements: Vec<WinitRenderElements> = state
+            .fps_counter
+            .render_elements(renderer, output.name().as_str(), output_geo, scale)
+            .into_iter()
+            .map(WinitRenderElements::Text)
+            .collect();
+        elements.extend(error_text_elements);
+        elements.extend(error_background_elements);
+        elements.extend(fps_overlay_elements);
+        elements.extend(
+            damage_blink::elements_for_output(
+                state.damage_blink_rects_for_output(&output),
+                output_geo,
+                scale,
+            )
+            .into_iter()
+            .map(WinitRenderElements::Blink),
+        );
+        // A live lock surface is already part of the locked content.
+        if let Some(lock_surface) = state
+            .session_lock_surface_for_output(&output)
+            .filter(|_| !live_locker)
+        {
+            elements.extend(
+                crate::backend::window::lock_surface_elements(
+                    renderer,
+                    &lock_surface,
+                    scale,
+                    1.0,
+                )
+                .into_iter()
+                .map(WinitRenderElements::Window),
+            );
+        }
+        elements.extend(content_elements);
+
+        trace!(
+            output = %output.name(),
+            window_count = state.space.elements().count(),
+            render_element_count = elements.len(),
+            "rendering winit frame"
+        );
+        timing.render_element_count = elements.len();
+        timing.transform_snapshot_window_count =
+            state.transform_snapshot_window_ids.len();
+        timing.closing_snapshot_count = state.closing_window_snapshots.len();
+        timing.scene_build_elapsed_ms =
+            scene_build_started_at.elapsed().as_secs_f64() * 1000.0;
+
+        if elements.is_empty() {
+            if let Some(targets) =
+                state.composition_targets.get_mut(&output.name())
+            {
+                targets.clear_presentation();
+            }
+            update_primary_scanout_output(
+                &state.space,
+                &output,
+                &state.cursor_status,
+                state.session_lock_surface_for_output(&output).as_ref(),
+                &Default::default(),
+                &state.window_decorations,
+                &crate::presentation::WindowPrimaryOutputContext {
+                    composition_targets: &state.composition_targets,
+                    snapshot_window_ids: None,
+                    restore_presented: false,
+                    restore_replacements: false,
+                },
+            );
+        }
+        if !elements.is_empty() {
+            let frame_target = state.clock.now()
+                + output
+                    .current_mode()
+                    .map(|mode| Duration::from_secs_f64(1_000f64 / mode.refresh as f64))
+                    .unwrap_or(Duration::ZERO);
+            state.pre_repaint(&output, frame_target);
+
+            let render_started_at = Instant::now();
+            let render_output_result = {
+                timescope::scope!("winit render_output");
+                damage_tracker.render_output(
+                    renderer,
+                    &mut framebuffer,
+                    0,
+                    &elements,
+                    [0.1, 0.1, 0.1, 1.0],
+                )
+            };
+            timing.render_elapsed_ms =
+                render_started_at.elapsed().as_secs_f64() * 1000.0;
+            if let Ok(render_output_result) = render_output_result {
+                // Only a frame that renders is submitted, so only it is dumped.
+                debug_dump_presented_frame(size);
+                let output_states = &render_output_result.states;
+                let composition_states = if state.session_lock_active {
+                    Default::default()
+                } else {
+                    composition_presentation.presented_states(output_states)
+                };
+                let mut effective_render_states = output_states.clone();
+                if !state.session_lock_active {
+                    crate::backend::composition::merge_presented_states(
+                        &mut effective_render_states,
+                        &composition_presentation.source_states(output_states),
+                    );
+                }
+                if let Some(targets) =
+                    state.composition_targets.get_mut(&output.name())
+                {
+                    targets.update_presentation(
+                        composition_states,
+                        effective_render_states.clone(),
+                    );
+                }
+                if manual_invalidate_debug_enabled() {
+                    info!(
+                        output = %output.name(),
+                        final_damage = ?render_output_result.damage,
+                        "manual invalidate render output damage"
+                    );
+                }
+                should_submit_frame = true;
+                update_primary_scanout_output(
+                    &state.space,
+                    &output,
+                    &state.cursor_status,
+                    state.session_lock_surface_for_output(&output).as_ref(),
+                    &effective_render_states,
+                    &state.window_decorations,
+                    &crate::presentation::WindowPrimaryOutputContext {
+                        composition_targets: &state.composition_targets,
+                        snapshot_window_ids: (!state.session_lock_active)
+                            .then_some(&state.transform_snapshot_window_ids),
+                        restore_presented: false,
+                        restore_replacements: false,
+                    },
+                );
+                let frame_time = Duration::from(state.clock.now())
+                    + output
+                        .current_mode()
+                        .map(|mode| Duration::from_secs_f64(1_000f64 / mode.refresh as f64))
+                        .unwrap_or(Duration::ZERO);
+
+                if render_output_result.damage.is_some() {
+                    let mut output_presentation_feedback =
+                        take_presentation_feedback(
+                            &output,
+                            &state.space,
+                            state
+                                .session_lock_surface_for_output(&output)
+                                .as_ref(),
+                            &effective_render_states,
+                        );
+                    output_presentation_feedback.presented::<Duration, Monotonic>(
+                        frame_time,
+                        output
+                            .current_mode()
+                            .map(|mode| Refresh::fixed(Duration::from_secs_f64(1_000f64 / mode.refresh as f64)))
+                            .unwrap_or(Refresh::Unknown),
+                        0,
+                        wp_presentation_feedback::Kind::Vsync,
+                    );
+                }
+
+                state.post_repaint(&output, frame_time, &effective_render_states);
+                state.fps_counter.record_present(output.name().as_str());
+            }
+        }
+        capture_elements = elements;
+    }
+    let submit_started_at = Instant::now();
+    if should_submit_frame {
+        backend.submit(Some(&[damage])).unwrap();
+    }
+    // Capture frames (hyprland-toplevel-export, ext-image-copy-capture).
+    // Rendered after the window frame is submitted: drawing into a
+    // capture buffer binds another target, and an undamaged
+    // `render_output` would not bind the window surface again before the
+    // swap. The host draws the cursor, so there is none to include.
+    if !state.hyprland_toplevel_export_state.pending.is_empty() {
+        timescope::scope!("winit hyprland toplevel export");
+        crate::backend::image_copy_capture_render::process_hyprland_toplevel_exports(
+            &mut state.hyprland_toplevel_export_state,
+            &state.space,
+            backend.renderer(),
+            &[],
+            state.start_time.elapsed(),
+        );
+    }
+    if !state.image_copy_capture_pending.is_empty() {
+        timescope::scope!("winit image capture");
+        let presented = state.start_time.elapsed();
+        let renderer = backend.renderer();
+        crate::backend::image_copy_capture_render::process_image_copy_capture_for_toplevels(
+            &mut state.image_copy_capture_pending,
+            &state.space,
+            renderer,
+            &[],
+            presented,
+        );
+        crate::backend::image_copy_capture_render::process_image_copy_capture_for_output(
+            &mut state.image_copy_capture_pending,
+            renderer,
+            &output,
+            &capture_elements,
+            &[],
+            presented,
+        );
+    }
+    // wlr-screencopy frames (hyprpicker, grim's older protocol),
+    // rendered after the submit for the same reason.
+    {
+        timescope::scope!("winit screencopy output");
+        crate::backend::screencopy_render::process_screencopy_queue_for_output(
+            &mut state.screencopy_state,
+            &state.loop_handle,
+            backend.renderer(),
+            &output,
+            &capture_elements,
+            &[],
+            None,
+        );
+    }
+    let submit_elapsed_ms =
+        submit_started_at.elapsed().as_secs_f64() * 1000.0;
+
+    state.space.refresh();
+    state.cleanup_popups_with_debug("winit-post-render");
+    state.pending_decoration_damage.clear();
+    state.clear_source_damage();
+    state.finish_damage_blink_frame();
+    let _ = state.display_handle.flush_clients();
+    let total_redraw_elapsed_ms =
+        redraw_started_at.elapsed().as_secs_f64() * 1000.0;
+
+    if animation_timing_debug_enabled()
+        && (timing.transform_snapshot_window_count > 0
+            || timing.closing_snapshot_count > 0
+            || decorations_refresh_elapsed_ms >= spike_threshold_ms
+            || layer_effects_elapsed_ms >= spike_threshold_ms
+            || timing.render_elapsed_ms >= spike_threshold_ms
+            || total_redraw_elapsed_ms >= spike_threshold_ms)
+    {
+        if total_redraw_elapsed_ms >= spike_threshold_ms
+            || timing.render_elapsed_ms >= spike_threshold_ms
+            || decorations_refresh_elapsed_ms >= spike_threshold_ms
+            || layer_effects_elapsed_ms >= spike_threshold_ms
+        {
+            warn!(
+                output = %output.name(),
+                decorations_refresh_elapsed_ms,
+                layer_effects_elapsed_ms,
+                scene_build_elapsed_ms = timing.scene_build_elapsed_ms,
+                render_elapsed_ms = timing.render_elapsed_ms,
+                submit_elapsed_ms,
+                total_redraw_elapsed_ms,
+                render_element_count = timing.render_element_count,
+                transform_snapshot_window_count =
+                    timing.transform_snapshot_window_count,
+                closing_snapshot_count = timing.closing_snapshot_count,
+                should_submit_frame,
+                spike_threshold_ms,
+                "animation timing: winit frame spike"
+            );
+        } else {
+            info!(
+                output = %output.name(),
+                decorations_refresh_elapsed_ms,
+                layer_effects_elapsed_ms,
+                scene_build_elapsed_ms = timing.scene_build_elapsed_ms,
+                render_elapsed_ms = timing.render_elapsed_ms,
+                submit_elapsed_ms,
+                total_redraw_elapsed_ms,
+                render_element_count = timing.render_element_count,
+                transform_snapshot_window_count =
+                    timing.transform_snapshot_window_count,
+                closing_snapshot_count = timing.closing_snapshot_count,
+                should_submit_frame,
+                spike_threshold_ms,
+                "animation timing: winit frame"
+            );
+        }
+    }
+}
+
 pub fn init_winit(
     event_loop: &mut EventLoop<ShojiWM>,
     state: &mut ShojiWM,
@@ -1028,12 +1620,13 @@ pub fn init_winit(
         winit_render_mode(&output).expect("winit output has a mode right after creation");
     let mut damage_tracker = OutputDamageTracker::from_mode_source(initial_render_mode.clone());
     let mut blink_damage_tracker = OutputDamageTracker::from_mode_source(initial_render_mode);
+    let event_output = output.clone();
     event_loop
         .handle()
         .insert_source(winit, move |event, _, state| {
             match event {
                 WinitEvent::Resized { size, .. } => {
-                    output.change_current_state(
+                    event_output.change_current_state(
                         Some(Mode {
                             size,
                             refresh: 60_000,
@@ -1044,616 +1637,49 @@ pub fn init_winit(
                     );
                     // A locked session's surfaces take the new size too.
                     state.configure_session_lock_surfaces();
+                    state.needs_redraw = true;
                 }
                 WinitEvent::Input(event) => state.process_input_event(event),
-                WinitEvent::Redraw => {
-                    // Anything queued up to here is part of this frame. A request
-                    // raised while drawing is for this same frame, so it must not
-                    // buy another one (see `ShojiWM::in_winit_redraw`).
-                    state.in_winit_redraw = true;
-                    let mut backend = backend.borrow_mut();
-                    timescope::scope!("winit redraw");
-                    sync_winit_damage_tracker(&mut damage_tracker, &output);
-                    sync_winit_damage_tracker(&mut blink_damage_tracker, &output);
-                    let redraw_started_at = Instant::now();
-                    let spike_threshold_ms = animation_spike_threshold_ms();
-                    let decorations_refresh_started_at = Instant::now();
-                    {
-                        timescope::scope!("winit refresh_window_decorations");
-                        if let Err(err) =
-                            state.refresh_window_decorations_for_output(Some(output.name().as_str()))
-                        {
-                            warn!(error = ?err, "failed to refresh window decorations for winit");
-                        }
-                    }
-                    state.refresh_drag_views();
-                    let decorations_refresh_elapsed_ms =
-                        decorations_refresh_started_at.elapsed().as_secs_f64() * 1000.0;
-                    crate::backend::tty::report_pending_effect_errors(state);
-                    let layer_effects_started_at = Instant::now();
-                    {
-                        timescope::scope!("winit refresh_layer_and_popup_effects");
-                        if let Err(err) =
-                            state.refresh_layer_effects_for_output(output.name().as_str())
-                        {
-                            warn!(error = ?err, "failed to refresh layer effects for winit");
-                        }
-                        if let Err(err) =
-                            state.refresh_popup_effects_for_output(output.name().as_str())
-                        {
-                            warn!(error = ?err, "failed to refresh popup effects for winit");
-                        }
-                    }
-                    let layer_effects_elapsed_ms =
-                        layer_effects_started_at.elapsed().as_secs_f64() * 1000.0;
-
-                    let size = backend.window_size();
-                    let damage = Rectangle::from_size(size);
-
-                    let mut should_submit_frame = false;
-                    // The frame's scene, kept for the ext-image-copy-capture frames
-                    // rendered after it is submitted.
-                    let capture_elements: Vec<WinitRenderElements>;
-                    let mut timing = WinitAnimationTimingMetrics::default();
-                    {
-                        timescope::scope!("winit scene build");
-                        let scene_build_started_at = Instant::now();
-                        crate::backend::lock_scene::apply_pending();
-                        let (renderer, mut framebuffer) = backend.bind().unwrap();
-                        let output_geo = state.space.output_geometry(&output).unwrap();
-                        let scale =
-                            smithay::utils::Scale::from(output.current_scale().fractional_scale());
-                        let windows_top_to_bottom: Vec<_> = state
-                            .windows_for_output_top_to_bottom(&output)
-                            .into_iter()
-                            .cloned()
-                            .collect();
-                        let mut extra_damage = state.pending_decoration_damage.clone();
-                        if state.take_full_damage(&output.name()) {
-                            extra_damage.push(crate::ssd::LogicalRect::new(
-                                output_geo.loc.x,
-                                output_geo.loc.y,
-                                output_geo.size.w,
-                                output_geo.size.h,
-                            ));
-                        }
-                        let (_, _lower_layer_elements) =
-                            window_render::layer_elements_for_output(renderer, &output, scale, 1.0);
-
-                        let composition_plan =
-                            state.output_composition_plan(output.name().as_str());
-                        let composition_all_windows =
-                            if composition_plan.selected_window_ids().is_empty() {
-                                Vec::new()
-                            } else {
-                                state.windows_top_to_bottom_all()
-                            };
-                        // Fullscreen fast path (mirrors tty): collapse the
-                        // scene to "overlay layers above one raw client
-                        // surface". Winit has no DRM planes so no scanout,
-                        // but stacking policy and perf behavior stay aligned.
-                        let fullscreen_scanout = if composition_plan.has_default_windows() {
-                            crate::backend::tty::fullscreen_scanout_window(
-                                &state.space,
-                                &state.window_decorations,
-                                &windows_top_to_bottom,
-                                state.closing_window_snapshots.len(),
-                                &output,
-                                output_geo,
-                                scale,
-                            )
-                        } else {
-                            None
-                        };
-                        crate::backend::tty::note_fullscreen_fast_path_transition(
-                            output.name().as_str(),
-                            fullscreen_scanout.is_some(),
-                        );
-                        let mut composition_windows = std::collections::HashSet::new();
-                        let mut composition_targets = state
-                            .composition_targets
-                            .remove(output.name().as_str())
-                            .unwrap_or_default();
-                        let scene_context = crate::backend::composition::SceneContext {
-                            output_geo,
-                            scale,
-                            primary: true,
-                            scope: output.name(),
-                        };
-                        let built = {
-                            let mut scene = WinitScene {
-                                renderer: &mut *renderer,
-                                state: &mut *state,
-                                output: &output,
-                                windows_top_to_bottom: &windows_top_to_bottom,
-                                all_windows_top_to_bottom: &composition_all_windows,
-                                fullscreen_window: fullscreen_scanout.as_ref(),
-                                extra_damage: &mut extra_damage,
-                                composition_windows: &mut composition_windows,
-                            };
-                            crate::backend::composition::Builder::new(
-                                &composition_plan,
-                                &output.name(),
-                            )
-                            .build(&mut scene, &mut composition_targets, &scene_context)
-                        };
-                        state
-                            .composition_targets
-                            .insert(output.name(), composition_targets);
-                        {
-                            let ShojiWM {
-                                composition_scope_caches,
-                                window_decorations,
-                                ..
-                            } = &mut *state;
-                            composition_scope_caches.retain_scopes(
-                                output.name().as_str(),
-                                &composition_plan,
-                                window_decorations,
-                            );
-                        }
-                        if composition_windows.is_empty() {
-                            state.composition_windows.remove(output.name().as_str());
-                        } else {
-                            state.composition_windows.insert(output.name(), composition_windows);
-                        }
-                        let mut built = built.unwrap_or_else(|error| {
-                            warn!(?error, "failed to build the winit scene");
-                            crate::backend::composition::BuiltScene {
-                                elements: Vec::new(),
-                                below_layers: 0,
-                                covers_fullscreen: false,
-                                presentation: Default::default(),
-                            }
-                        });
-                        for snapshot in state
-                            .live_window_snapshots
-                            .values()
-                            .chain(state.complete_window_snapshots.values())
-                        {
-                            built.presentation.add_snapshot(snapshot);
-                        }
-                        let scene_elements = built.elements;
-                        let composition_presentation = built.presentation;
-                        let mut overlay_below_layers = built.below_layers;
-
-                        let computed_damage = if state.damage_blink_enabled {
-                            match blink_damage_tracker.damage_output(1, &scene_elements) {
-                                Ok((damage, _)) => damage.cloned(),
-                                Err(_) => None,
-                            }
-                        } else {
-                            None
-                        };
-
-                        if state.damage_blink_enabled {
-                            if let Some(damage) = computed_damage.as_deref() {
-                                state.record_damage_blink(&output, damage);
-                            }
-                            if manual_invalidate_debug_enabled() {
-                                info!(
-                                    output = %output.name(),
-                                    extra_damage = ?extra_damage,
-                                    blink_visible = ?state.damage_blink_rects_for_output(&output),
-                                    "manual invalidate blink inputs"
-                                );
-                            }
-                        }
-
-                        let mut content_elements: Vec<WinitRenderElements> = Vec::new();
-                        content_elements.extend(
-                            damage::elements_for_output(&extra_damage, output_geo)
-                                .into_iter()
-                                .map(WinitRenderElements::Damage),
-                        );
-                        overlay_below_layers += content_elements.len();
-                        content_elements.extend(scene_elements);
-                        let live_locker = state.session_lock_surface_for_output(&output)
-                            .as_ref().is_some_and(crate::backend::lock_scene::locker_ready);
-                        if state.session_lock_active {
-                            content_elements = Vec::new();
-                            if let Some(lock_surface) = state
-                                .session_lock_surface_for_output(&output)
-                                .filter(|_| live_locker)
-                            {
-                                // The lock surface in front of the selected roots, then
-                                // unlock overlays over both: their snapshot is this lock
-                                // scene only, without the diagnostics added below.
-                                content_elements.extend(
-                                    crate::backend::window::lock_surface_elements(
-                                        renderer,
-                                        &lock_surface,
-                                        scale,
-                                        1.0,
-                                    )
-                                    .into_iter()
-                                    .map(WinitRenderElements::Window),
-                                );
-                                content_elements.extend(
-                                    crate::backend::lock_scene::background_elements(
-                                        renderer,
-                                        &state.space,
-                                        &state.window_decorations,
-                                        &output,
-                                        scale,
-                                    )
-                                    .into_iter()
-                                    .map(WinitRenderElements::Window),
-                                );
-                                state.output_overlays.render(
-                                    renderer,
-                                    &output,
-                                    (output_geo.size.w, output_geo.size.h),
-                                    scale,
-                                    &mut content_elements,
-                                    0,
-                                    WinitRenderElements::Snapshot,
-                                );
-                            }
-                        }
-                        if !state.session_lock_active {
-                            state.output_overlays.render(renderer, &output,
-                                (output_geo.size.w, output_geo.size.h), scale, &mut content_elements,
-                                overlay_below_layers, WinitRenderElements::Snapshot);
-                            // Drag views: above everything (the host draws the cursor).
-                            let pointer = state
-                                .seat
-                                .get_pointer()
-                                .map(|pointer| pointer.current_location())
-                                .unwrap_or_default();
-                            let drag_elements = crate::backend::dnd::drag_elements(
-                                renderer,
-                                &mut state.dnd,
-                                &output,
-                                output_geo,
-                                scale,
-                                pointer,
-                            );
-                            content_elements.splice(
-                                0..0,
-                                drag_elements
-                                    .into_iter()
-                                    .map(|element| match element {
-                                        crate::backend::dnd::DragElement::Texture(element) => {
-                                            WinitRenderElements::TransformedSnapshot(element)
-                                        }
-                                        crate::backend::dnd::DragElement::Backdrop(element) => {
-                                            WinitRenderElements::TransformedDecoration(element)
-                                        }
-                                    }),
-                            );
-                        }
-
-                        let mut elements: Vec<WinitRenderElements> = Vec::new();
-                        let error_text_elements = crate::config_error::text_elements_for_output(
-                            renderer,
-                            &mut state.text_rasterizer,
-                            state.config_error_report.as_ref(),
-                            output_geo,
-                            scale,
-                        )
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(WinitRenderElements::Text);
-                        let error_background_elements =
-                            crate::config_error::background_elements_for_output(
-                                state.config_error_report.as_ref(),
-                                output_geo,
-                                scale,
-                            )
-                            .into_iter()
-                            .map(WinitRenderElements::Blink);
-                        // FPS overlay sits in front of everything else; build
-                        // before the blink + content layers so it ends up at
-                        // index 0 (top-most under smithay's element model).
-                        let fps_overlay_elements: Vec<WinitRenderElements> = state
-                            .fps_counter
-                            .render_elements(renderer, output.name().as_str(), output_geo, scale)
-                            .into_iter()
-                            .map(WinitRenderElements::Text)
-                            .collect();
-                        elements.extend(error_text_elements);
-                        elements.extend(error_background_elements);
-                        elements.extend(fps_overlay_elements);
-                        elements.extend(
-                            damage_blink::elements_for_output(
-                                state.damage_blink_rects_for_output(&output),
-                                output_geo,
-                                scale,
-                            )
-                            .into_iter()
-                            .map(WinitRenderElements::Blink),
-                        );
-                        // A live lock surface is already part of the locked content.
-                        if let Some(lock_surface) = state
-                            .session_lock_surface_for_output(&output)
-                            .filter(|_| !live_locker)
-                        {
-                            elements.extend(
-                                crate::backend::window::lock_surface_elements(
-                                    renderer,
-                                    &lock_surface,
-                                    scale,
-                                    1.0,
-                                )
-                                .into_iter()
-                                .map(WinitRenderElements::Window),
-                            );
-                        }
-                        elements.extend(content_elements);
-
-                        trace!(
-                            output = %output.name(),
-                            window_count = state.space.elements().count(),
-                            render_element_count = elements.len(),
-                            "rendering winit frame"
-                        );
-                        timing.render_element_count = elements.len();
-                        timing.transform_snapshot_window_count =
-                            state.transform_snapshot_window_ids.len();
-                        timing.closing_snapshot_count = state.closing_window_snapshots.len();
-                        timing.scene_build_elapsed_ms =
-                            scene_build_started_at.elapsed().as_secs_f64() * 1000.0;
-
-                        if elements.is_empty() {
-                            if let Some(targets) =
-                                state.composition_targets.get_mut(&output.name())
-                            {
-                                targets.clear_presentation();
-                            }
-                            update_primary_scanout_output(
-                                &state.space,
-                                &output,
-                                &state.cursor_status,
-                                state.session_lock_surface_for_output(&output).as_ref(),
-                                &Default::default(),
-                                &state.window_decorations,
-                                &crate::presentation::WindowPrimaryOutputContext {
-                                    composition_targets: &state.composition_targets,
-                                    snapshot_window_ids: None,
-                                    restore_presented: false,
-                                    restore_replacements: false,
-                                },
-                            );
-                        }
-                        if !elements.is_empty() {
-                            let frame_target = state.clock.now()
-                                + output
-                                    .current_mode()
-                                    .map(|mode| Duration::from_secs_f64(1_000f64 / mode.refresh as f64))
-                                    .unwrap_or(Duration::ZERO);
-                            state.pre_repaint(&output, frame_target);
-
-                            let render_started_at = Instant::now();
-                            let render_output_result = {
-                                timescope::scope!("winit render_output");
-                                damage_tracker.render_output(
-                                    renderer,
-                                    &mut framebuffer,
-                                    0,
-                                    &elements,
-                                    [0.1, 0.1, 0.1, 1.0],
-                                )
-                            };
-                            timing.render_elapsed_ms =
-                                render_started_at.elapsed().as_secs_f64() * 1000.0;
-                            if let Ok(render_output_result) = render_output_result {
-                                // Only a frame that renders is submitted, so only it is dumped.
-                                debug_dump_presented_frame(size);
-                                let output_states = &render_output_result.states;
-                                let composition_states = if state.session_lock_active {
-                                    Default::default()
-                                } else {
-                                    composition_presentation.presented_states(output_states)
-                                };
-                                let mut effective_render_states = output_states.clone();
-                                if !state.session_lock_active {
-                                    crate::backend::composition::merge_presented_states(
-                                        &mut effective_render_states,
-                                        &composition_presentation.source_states(output_states),
-                                    );
-                                }
-                                if let Some(targets) =
-                                    state.composition_targets.get_mut(&output.name())
-                                {
-                                    targets.update_presentation(
-                                        composition_states,
-                                        effective_render_states.clone(),
-                                    );
-                                }
-                                if manual_invalidate_debug_enabled() {
-                                    info!(
-                                        output = %output.name(),
-                                        final_damage = ?render_output_result.damage,
-                                        "manual invalidate render output damage"
-                                    );
-                                }
-                                should_submit_frame = true;
-                                update_primary_scanout_output(
-                                    &state.space,
-                                    &output,
-                                    &state.cursor_status,
-                                    state.session_lock_surface_for_output(&output).as_ref(),
-                                    &effective_render_states,
-                                    &state.window_decorations,
-                                    &crate::presentation::WindowPrimaryOutputContext {
-                                        composition_targets: &state.composition_targets,
-                                        snapshot_window_ids: (!state.session_lock_active)
-                                            .then_some(&state.transform_snapshot_window_ids),
-                                        restore_presented: false,
-                                        restore_replacements: false,
-                                    },
-                                );
-                                let frame_time = Duration::from(state.clock.now())
-                                    + output
-                                        .current_mode()
-                                        .map(|mode| Duration::from_secs_f64(1_000f64 / mode.refresh as f64))
-                                        .unwrap_or(Duration::ZERO);
-
-                                if render_output_result.damage.is_some() {
-                                    let mut output_presentation_feedback =
-                                        take_presentation_feedback(
-                                            &output,
-                                            &state.space,
-                                            state
-                                                .session_lock_surface_for_output(&output)
-                                                .as_ref(),
-                                            &effective_render_states,
-                                        );
-                                    output_presentation_feedback.presented::<Duration, Monotonic>(
-                                        frame_time,
-                                        output
-                                            .current_mode()
-                                            .map(|mode| Refresh::fixed(Duration::from_secs_f64(1_000f64 / mode.refresh as f64)))
-                                            .unwrap_or(Refresh::Unknown),
-                                        0,
-                                        wp_presentation_feedback::Kind::Vsync,
-                                    );
-                                }
-
-                                state.post_repaint(&output, frame_time, &effective_render_states);
-                                state.fps_counter.record_present(output.name().as_str());
-                            }
-                        }
-                        capture_elements = elements;
-                    }
-                    let submit_started_at = Instant::now();
-                    if should_submit_frame {
-                        backend.submit(Some(&[damage])).unwrap();
-                    }
-                    // Capture frames (hyprland-toplevel-export, ext-image-copy-capture).
-                    // Rendered after the window frame is submitted: drawing into a
-                    // capture buffer binds another target, and an undamaged
-                    // `render_output` would not bind the window surface again before the
-                    // swap. The host draws the cursor, so there is none to include.
-                    if !state.hyprland_toplevel_export_state.pending.is_empty() {
-                        timescope::scope!("winit hyprland toplevel export");
-                        crate::backend::image_copy_capture_render::process_hyprland_toplevel_exports(
-                            &mut state.hyprland_toplevel_export_state,
-                            &state.space,
-                            backend.renderer(),
-                            &[],
-                            state.start_time.elapsed(),
-                        );
-                    }
-                    if !state.image_copy_capture_pending.is_empty() {
-                        timescope::scope!("winit image capture");
-                        let presented = state.start_time.elapsed();
-                        let renderer = backend.renderer();
-                        crate::backend::image_copy_capture_render::process_image_copy_capture_for_toplevels(
-                            &mut state.image_copy_capture_pending,
-                            &state.space,
-                            renderer,
-                            &[],
-                            presented,
-                        );
-                        crate::backend::image_copy_capture_render::process_image_copy_capture_for_output(
-                            &mut state.image_copy_capture_pending,
-                            renderer,
-                            &output,
-                            &capture_elements,
-                            &[],
-                            presented,
-                        );
-                    }
-                    // wlr-screencopy frames (hyprpicker, grim's older protocol),
-                    // rendered after the submit for the same reason.
-                    {
-                        timescope::scope!("winit screencopy output");
-                        crate::backend::screencopy_render::process_screencopy_queue_for_output(
-                            &mut state.screencopy_state,
-                            &state.loop_handle,
-                            backend.renderer(),
-                            &output,
-                            &capture_elements,
-                            &[],
-                            None,
-                        );
-                    }
-                    let submit_elapsed_ms =
-                        submit_started_at.elapsed().as_secs_f64() * 1000.0;
-
-                    state.space.refresh();
-                    state.cleanup_popups_with_debug("winit-post-render");
-                    state.pending_decoration_damage.clear();
-                    state.clear_source_damage();
-                    state.finish_damage_blink_frame();
-                    let _ = state.display_handle.flush_clients();
-                    let total_redraw_elapsed_ms =
-                        redraw_started_at.elapsed().as_secs_f64() * 1000.0;
-
-                    if animation_timing_debug_enabled()
-                        && (timing.transform_snapshot_window_count > 0
-                            || timing.closing_snapshot_count > 0
-                            || decorations_refresh_elapsed_ms >= spike_threshold_ms
-                            || layer_effects_elapsed_ms >= spike_threshold_ms
-                            || timing.render_elapsed_ms >= spike_threshold_ms
-                            || total_redraw_elapsed_ms >= spike_threshold_ms)
-                    {
-                        if total_redraw_elapsed_ms >= spike_threshold_ms
-                            || timing.render_elapsed_ms >= spike_threshold_ms
-                            || decorations_refresh_elapsed_ms >= spike_threshold_ms
-                            || layer_effects_elapsed_ms >= spike_threshold_ms
-                        {
-                            warn!(
-                                output = %output.name(),
-                                decorations_refresh_elapsed_ms,
-                                layer_effects_elapsed_ms,
-                                scene_build_elapsed_ms = timing.scene_build_elapsed_ms,
-                                render_elapsed_ms = timing.render_elapsed_ms,
-                                submit_elapsed_ms,
-                                total_redraw_elapsed_ms,
-                                render_element_count = timing.render_element_count,
-                                transform_snapshot_window_count =
-                                    timing.transform_snapshot_window_count,
-                                closing_snapshot_count = timing.closing_snapshot_count,
-                                should_submit_frame,
-                                spike_threshold_ms,
-                                "animation timing: winit frame spike"
-                            );
-                        } else {
-                            info!(
-                                output = %output.name(),
-                                decorations_refresh_elapsed_ms,
-                                layer_effects_elapsed_ms,
-                                scene_build_elapsed_ms = timing.scene_build_elapsed_ms,
-                                render_elapsed_ms = timing.render_elapsed_ms,
-                                submit_elapsed_ms,
-                                total_redraw_elapsed_ms,
-                                render_element_count = timing.render_element_count,
-                                transform_snapshot_window_count =
-                                    timing.transform_snapshot_window_count,
-                                closing_snapshot_count = timing.closing_snapshot_count,
-                                should_submit_frame,
-                                spike_threshold_ms,
-                                "animation timing: winit frame"
-                            );
-                        }
-                    }
-
-                    // `schedule_redraw` is what asks for the next frame, so an
-                    // idle screen ends here instead of recompositing itself. The
-                    // exceptions are work with no visible damage behind it: image
-                    // captures and wlr-screencopy frames are rendered inside this
-                    // callback, so a queue that is still non-empty (or a request
-                    // that could not be delivered mid-frame) owes one more pass.
-                    state.in_winit_redraw = false;
-                    let owed = std::mem::take(&mut state.winit_redraw_owed);
-                    let pending_capture = !state.image_copy_capture_pending.is_empty()
-                        || state
-                            .space
-                            .outputs()
-                            .any(|output| state.screencopy_state.has_screencopy_for_output(output));
-                    if owed || pending_capture {
-                        backend.window().request_redraw();
-                    }
-                }
+                WinitEvent::Redraw => {}
                 WinitEvent::CloseRequested => {
                     state.shutdown();
                 }
                 _ => (),
             };
         })?;
+
+    // Frames are drawn here, after each dispatch round: a commit, an input
+    // event or a capture request buys exactly one frame, and an idle round buys
+    // none. Drawing from winit's own redraw events instead ties the compositor
+    // to a delivery path it cannot drive — a request raised while the loop
+    // sleeps is never delivered (measured: six requests, three deliveries, none
+    // after startup) — and a screencopy request has to reach a render pass
+    // either way. The tty backend renders post-dispatch for the same reasons.
+    let driver_backend = backend.clone();
+    let driver_output = output;
+    let damage_tracker = RefCell::new(damage_tracker);
+    let blink_damage_tracker = RefCell::new(blink_damage_tracker);
+    event_loop.handle().insert_idle(move |state: &mut ShojiWM| {
+        if !state.take_winit_frame_request() {
+            return;
+        }
+        let Ok(mut backend) = driver_backend.try_borrow_mut() else {
+            return;
+        };
+        let Ok(mut damage_tracker) = damage_tracker.try_borrow_mut() else {
+            return;
+        };
+        let Ok(mut blink_damage_tracker) = blink_damage_tracker.try_borrow_mut() else {
+            return;
+        };
+        draw_frame(
+            state,
+            &mut backend,
+            &driver_output,
+            &mut damage_tracker,
+            &mut blink_damage_tracker,
+        );
+    });
 
     Ok(())
 }
