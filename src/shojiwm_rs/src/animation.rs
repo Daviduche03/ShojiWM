@@ -570,6 +570,13 @@ impl Animation {
                 }
             }
         });
+        if std::env::var_os("SHOJI_ANIM_TRACE").is_some() {
+            eprintln!(
+                "anim-trace create slot={slot} caller={}\n{}",
+                std::panic::Location::caller(),
+                std::backtrace::Backtrace::force_capture()
+            );
+        }
         on_cleanup(move || {
             CLOCK.with(|clock| {
                 if let Some(entry) = clock.borrow_mut().animations.get_mut(slot) {
@@ -1001,6 +1008,36 @@ pub(crate) fn schedule() -> shojiwm_lib::runtime_api::RuntimeSchedule {
 }
 
 /// Milliseconds until the next timer, if any, from the wall clock.
+/// Debug: print the animation slots that still hold a timeline, once a second.
+pub(crate) fn debug_running_animations() {
+    use std::cell::Cell;
+    thread_local! {
+        static LAST: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    }
+    let due = LAST.with(|last| {
+        let now = std::time::Instant::now();
+        let due = last.get().is_none_or(|at| now.duration_since(at).as_millis() >= 1000);
+        if due {
+            last.set(Some(now));
+        }
+        due
+    });
+    if !due {
+        return;
+    }
+    let slots: Vec<usize> = CLOCK.with(|clock| {
+        clock
+            .borrow()
+            .animations
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.as_ref().is_some_and(|e| e.borrow().timeline.is_some()))
+            .map(|(slot, _)| slot)
+            .collect()
+    });
+    eprintln!("anim-trace running slots: {slots:?}");
+}
+
 pub(crate) fn next_timer_delay() -> Option<u64> {
     CLOCK.with(|clock| {
         let clock = clock.borrow();

@@ -196,6 +196,9 @@ fn begin_turn(now_ms: Option<f64>) {
 
 fn next_poll() -> Option<u64> {
     if animation::has_running_animations() {
+        if std::env::var_os("SHOJI_ANIM_TRACE").is_some() {
+            animation::debug_running_animations();
+        }
         Some(0)
     } else {
         animation::next_timer_delay()

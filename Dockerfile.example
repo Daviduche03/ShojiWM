@@ -1,0 +1,24 @@
+FROM debian:trixie-slim AS build
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential pkg-config ca-certificates curl git clang libclang-dev \
+      libwayland-dev libxkbcommon-dev libinput-dev libudev-dev libseat-dev \
+      libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev \
+      libpixman-1-dev libfontconfig1-dev libfreetype-dev \
+      libxcb1-dev libxcb-composite0-dev libxcb-render0-dev libxcb-shm0-dev \
+      libxcb-xfixes0-dev libxcb-util-dev libxcb-image0-dev \
+      libxcb-cursor-dev libxcb-render-util0-dev libx11-xcb-dev libxcursor-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+      | sh -s -- -y --profile minimal --default-toolchain stable
+ENV PATH=/root/.cargo/bin:$PATH
+
+WORKDIR /build
+COPY . .
+
+RUN find . -name '*.rs' -not -path './target/*' -exec touch {} + &&     cargo build --release -p shojiwm_rs --example default_config
+
+FROM scratch
+COPY --from=build /build/target/release/examples/default_config /stock-shojiwm
