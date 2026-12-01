@@ -1047,6 +1047,10 @@ pub fn init_winit(
                 }
                 WinitEvent::Input(event) => state.process_input_event(event),
                 WinitEvent::Redraw => {
+                    // Anything queued up to here is part of this frame. A request
+                    // raised while drawing is for this same frame, so it must not
+                    // buy another one (see `ShojiWM::in_winit_redraw`).
+                    state.in_winit_redraw = true;
                     let mut backend = backend.borrow_mut();
                     timescope::scope!("winit redraw");
                     sync_winit_damage_tracker(&mut damage_tracker, &output);
@@ -1627,22 +1631,20 @@ pub fn init_winit(
                         }
                     }
 
-                    // Redraw only when there is something to show. Asking
-                    // unconditionally makes nested mode render as fast as the CPU
-                    // allows: an idle nested session with nothing on screen
-                    // measured 99.9% of a core (stock build), so every idle
-                    // second was spent recompositing an unchanged frame.
-                    //
-                    // Damage, pending image captures and queued screencopy all
-                    // arrive as events; while any of them exists another frame is
-                    // owed. Otherwise the loop goes back to waiting, and input or
-                    // client commits wake it again.
+                    // `schedule_redraw` is what asks for the next frame, so an
+                    // idle screen ends here instead of recompositing itself. The
+                    // exceptions are work with no visible damage behind it: image
+                    // captures and wlr-screencopy frames are rendered inside this
+                    // callback, so a queue that is still non-empty (or a request
+                    // that could not be delivered mid-frame) owes one more pass.
+                    state.in_winit_redraw = false;
+                    let owed = std::mem::take(&mut state.winit_redraw_owed);
                     let pending_capture = !state.image_copy_capture_pending.is_empty()
                         || state
                             .space
                             .outputs()
                             .any(|output| state.screencopy_state.has_screencopy_for_output(output));
-                    if !damage.is_empty() || pending_capture {
+                    if owed || pending_capture {
                         backend.window().request_redraw();
                     }
                 }

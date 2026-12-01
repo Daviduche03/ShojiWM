@@ -656,6 +656,14 @@ pub struct ShojiWM {
 
     pub is_running: bool,
     pub needs_redraw: bool,
+    /// True while the winit backend is drawing a frame. A redraw request raised
+    /// from inside that frame is for the frame already being drawn, so it is
+    /// dropped instead of re-arming the loop (an idle nested session used to
+    /// recompose an unchanged frame as fast as the CPU allowed).
+    pub in_winit_redraw: bool,
+    /// A redraw request that arrived while the winit backend was borrowed could
+    /// not be delivered; the frame that releases it re-requests once it ends.
+    pub winit_redraw_owed: bool,
     /// Pointer motion happened this dispatch cycle and nothing else damaged
     /// the frame: instead of a full render, try to move only the DRM cursor
     /// plane (see `backend::tty::try_fast_cursor_move`). `needs_redraw`
@@ -2006,6 +2014,8 @@ impl ShojiWM {
 
             is_running: true,
             needs_redraw: true,
+            in_winit_redraw: false,
+            winit_redraw_owed: false,
             cursor_fast_move_pending: false,
             last_pointer_motion_at: None,
             pending_pointer_input: None,
@@ -5334,6 +5344,22 @@ impl ShojiWM {
         }
         self.needs_redraw = true;
         self.redraw_all_outputs = true;
+        // The winit backend renders from winit's own `RedrawRequested`, so a
+        // state change has to ask for exactly one frame. Asking here, rather
+        // than asking for the next frame at the end of every frame, is what
+        // keeps an idle nested session at 0%: a commit, an input event or a
+        // runtime timer buys one frame, and an unchanged screen buys none.
+        // The tty backend has no such source: it renders in post-dispatch
+        // maintenance, which is why this is a no-op when it is not running.
+        if !self.in_winit_redraw {
+            match self.winit_backend.as_ref().map(|backend| backend.try_borrow()) {
+                Some(Ok(backend)) => backend.window().request_redraw(),
+                // A capture or a frame holds the backend right now. The frame
+                // that releases it re-requests on its way out.
+                Some(Err(_)) => self.winit_redraw_owed = true,
+                None => (),
+            }
+        }
         // Intentionally no `loop_signal.wakeup()` — this mirrors niri's `queue_redraw`
         // (a pure state transition). All callers run inside event-loop dispatch
         // callbacks (Wayland commits, input, DRM VBlank/timer, XWayland), so dispatch
